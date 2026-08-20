@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Simple PDF Editor</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:Arial,sans-serif;background:#eef2f7;color:#172033}
+header{background:#17365d;color:#fff;padding:15px 20px;display:flex;justify-content:space-between}
+.toolbar{background:#fff;padding:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;border-bottom:1px solid #ddd}
+button,.file{border:0;border-radius:7px;padding:9px 13px;background:#2f75b5;color:#fff;cursor:pointer}
+button:hover,.file:hover{background:#245d91}
+input[type=file]{display:none}
+.num{width:72px;padding:8px;border:1px solid #bbb;border-radius:6px}
+.workspace{display:flex;height:calc(100vh - 108px);overflow:hidden}
+.side{width:245px;background:#fff;padding:16px;border-right:1px solid #ddd;font-size:13px;line-height:1.5}
+.editor{flex:1;overflow:auto;padding:25px;text-align:center}
+.page{position:relative;display:inline-block;background:#fff;margin-bottom:24px;box-shadow:0 3px 15px #0002}
+canvas{display:block}
+.box{position:absolute;min-width:90px;min-height:26px;padding:4px;border:1px dashed #2f75b5;background:transparent;color:#000;cursor:move;text-align:left;overflow:hidden;white-space:pre-wrap}
+.box:focus{outline:2px solid #2f75b5;background:transparent}
+.empty{padding:80px 20px;color:#667085}
+#message{position:fixed;right:20px;bottom:20px;max-width:420px;background:#172033;color:#fff;padding:12px 15px;border-radius:8px;display:none;z-index:100}
+@media(max-width:700px){.side{display:none}.editor{padding:10px}}
+</style>
+</head>
+<body>
+
+<header>
+  <b>Simple PDF Editor</b>
+  <span id="status">No PDF loaded</span>
+</header>
+
+<div class="toolbar">
+  <label class="file" for="pdf">Upload PDF</label>
+  <input id="pdf" type="file" accept="application/pdf">
+
+  <button id="add">Add Text</button>
+
+  <label>Font Size
+    <input id="size" class="num" type="number" value="16" min="8" max="72">
+  </label>
+
+  <label>Box Width
+    <input id="boxW" class="num" type="number" value="180" min="40" max="800">
+  </label>
+
+  <label>Box Height
+    <input id="boxH" class="num" type="number" value="45" min="25" max="500">
+  </label>
+
+  <button id="applyBox">Apply Size</button>
+  <button id="clear">Clear Added Text</button>
+  <button id="download">Download PDF</button>
+</div>
+
+<div class="workspace">
+<aside class="side">
+<h3>How to use</h3>
+<p>1. Upload your PDF.</p>
+<p>2. Click <b>Add Text</b>.</p>
+<p>3. Click the PDF where you want the text.</p>
+<p>4. Type your answer.</p>
+<p>5. Select the box and change Font Size, Width or Height.</p>
+<p>6. Click <b>Download PDF</b>.</p>
+<hr>
+<b>Note:</b> This editor adds text on top of the original PDF. It does not remove existing PDF text.
+</aside>
+
+<main id="editor" class="editor">
+<div id="empty" class="empty">
+<h2>Upload a PDF to begin</h2>
+<p>Your PDF is processed in your browser.</p>
+</div>
+</main>
+</div>
+
+<div id="message"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+
+<script type="module">
+import * as pdfjsLib from "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.4.168/pdf.min.mjs";
+
+pdfjsLib.GlobalWorkerOptions.workerSrc =
+"https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.4.168/pdf.worker.min.mjs";
+
+const input=document.getElementById("pdf");
+const editor=document.getElementById("editor");
+const status=document.getElementById("status");
+const message=document.getElementById("message");
+
+let original=null;
+let pages=[];
+let addMode=false;
+
+function showMessage(text, error=false){
+  message.textContent=text;
+  message.style.display="block";
+  message.style.background=error?"#b42318":"#172033";
+  setTimeout(()=>message.style.display="none",5000);
+}
+
+input.addEventListener("change",async e=>{
+  try{
+    const file=e.target.files[0];
+    if(!file)return;
+
+    original=new Uint8Array(await file.arrayBuffer());
+
+    // PDF.js may transfer/detach the ArrayBuffer it receives.
+    // Keep a separate copy for the final PDF export.
+    const renderBytes=new Uint8Array(original);
+
+    // Basic validation before trying to open the file.
+    const header=new TextDecoder().decode(
+      renderBytes.slice(0,8)
+    );
+
+    if(!header.startsWith("%PDF-")){
+      throw new Error(
+        "The selected file is not a valid PDF. Please choose a real .pdf file."
+      );
+    }
+
+    const pdf=await pdfjsLib.getDocument({
+      data:renderBytes
+    }).promise;
+
+    editor.innerHTML="";
+    pages=[];
+
+    status.textContent=pdf.numPages+" page(s) loaded";
+
+    for(let n=1;n<=pdf.numPages;n++){
+      const p=await pdf.getPage(n);
+      const viewport=p.getViewport({scale:1.35});
+
+      const wrap=document.createElement("div");
+      wrap.className="page";
+      wrap.dataset.page=n;
+
+      const canvas=document.createElement("canvas");
+      canvas.width=viewport.width;
+      canvas.height=viewport.height;
+
+      wrap.appendChild(canvas);
+      editor.appendChild(wrap);
+
+      await p.render({
+        canvasContext:canvas.getContext("2d"),
+        viewport
+      }).promise;
+
+      const obj={
+        wrap,
+        canvas,
+        texts:[]
+      };
+
+      pages.push(obj);
+
+      wrap.addEventListener("click",ev=>{
+        if(!addMode || ev.target!==canvas)return;
+
+        const r=canvas.getBoundingClientRect();
+
+        addText(
+          obj,
+          ev.clientX-r.left,
+          ev.clientY-r.top
+        );
+
+        addMode=false;
+        document.getElementById("add").textContent="Add Text";
+      });
+    }
+
+    showMessage("PDF loaded successfully.");
+  }catch(err){
+    console.error(err);
+    showMessage("Could not load the PDF: "+err.message,true);
+  }
+});
+
+document.getElementById("add").onclick=()=>{
+  if(!original){
+    showMessage("Upload a PDF first.",true);
+    return;
+  }
+
+  addMode=!addMode;
+  document.getElementById("add").textContent=
+    addMode?"Click PDF...":"Add Text";
+};
+
+function addText(page,x,y){
+  const b=document.createElement("div");
+
+  b.className="box";
+  b.contentEditable="true";
+  b.spellcheck=false;
+
+  b.style.left=x+"px";
+  b.style.top=y+"px";
+  b.style.fontSize=document.getElementById("size").value+"px";
+  b.style.width=document.getElementById("boxW").value+"px";
+  b.style.height=document.getElementById("boxH").value+"px";
+
+  b.textContent="Type here";
+
+  page.wrap.appendChild(b);
+  page.texts.push(b);
+
+  b.focus();
+  selectBoxValues(b);
+
+  let dragging=false;
+  let dx=0;
+  let dy=0;
+
+  b.addEventListener("mousedown",e=>{
+    if(e.target!==b)return;
+
+    const selection=window.getSelection();
+
+    if(selection && selection.toString().length>0)return;
+
+    dragging=true;
+    dx=e.clientX-b.offsetLeft;
+    dy=e.clientY-b.offsetTop;
+
+    e.preventDefault();
+    e.stopPropagation();
+  });
+
+  document.addEventListener("mousemove",e=>{
+    if(!dragging)return;
+
+    b.style.left=Math.max(0,e.clientX-dx)+"px";
+    b.style.top=Math.max(0,e.clientY-dy)+"px";
+  });
+
+  document.addEventListener("mouseup",()=>{
+    dragging=false;
+  });
+
+  b.addEventListener("focus",()=>{
+    selectBoxValues(b);
+  });
+
+  b.addEventListener("click",e=>{
+    e.stopPropagation();
+  });
+
+  b.addEventListener("input",()=>{
+    // Keeps typing responsive without changing the PDF.
+  });
+}
+
+function selectBoxValues(box){
+  document.getElementById("size").value=
+    Math.round(parseFloat(box.style.fontSize)||16);
+
+  document.getElementById("boxW").value=
+    Math.round(box.offsetWidth);
+
+  document.getElementById("boxH").value=
+    Math.round(box.offsetHeight);
+}
+
+function getSelectedBox(){
+  return document.querySelector(".box:focus");
+}
+
+document.getElementById("applyBox").onclick=()=>{
+  const selected=getSelectedBox();
+
+  if(!selected){
+    showMessage("Click inside a text box first.",true);
+    return;
+  }
+
+  selected.style.fontSize=
+    document.getElementById("size").value+"px";
+
+  selected.style.width=
+    document.getElementById("boxW").value+"px";
+
+  selected.style.height=
+    document.getElementById("boxH").value+"px";
+};
+
+document.getElementById("size").addEventListener("change",()=>{
+  const selected=getSelectedBox();
+  if(selected){
+    selected.style.fontSize=
+      document.getElementById("size").value+"px";
+  }
+});
+
+document.getElementById("boxW").addEventListener("change",()=>{
+  const selected=getSelectedBox();
+  if(selected){
+    selected.style.width=
+      document.getElementById("boxW").value+"px";
+  }
+});
+
+document.getElementById("boxH").addEventListener("change",()=>{
+  const selected=getSelectedBox();
+  if(selected){
+    selected.style.height=
+      document.getElementById("boxH").value+"px";
+  }
+});
+
+document.getElementById("clear").onclick=()=>{
+  pages.forEach(p=>{
+    p.texts.forEach(b=>b.remove());
+    p.texts=[];
+  });
+
+  showMessage("Added text has been cleared.");
+};
+
+document.getElementById("download").onclick=async()=>{
+  try{
+    if(!original){
+      showMessage("Upload a PDF first.",true);
+      return;
+    }
+
+    if(typeof PDFLib==="undefined"){
+      throw new Error(
+        "PDF library did not load. Check your internet connection and reload the page."
+      );
+    }
+
+    showMessage("Creating your PDF...");
+
+    // Use a fresh copy so PDFLib receives an intact PDF buffer.
+    const exportBytes=new Uint8Array(original);
+    const doc=await PDFLib.PDFDocument.load(exportBytes);
+
+    const font=await doc.embedFont(
+      PDFLib.StandardFonts.Helvetica
+    );
+
+    pages.forEach(p=>{
+      const page=doc.getPage(
+        Number(p.wrap.dataset.page)-1
+      );
+
+      const scaleX=
+        page.getWidth()/p.canvas.width;
+
+      const scaleY=
+        page.getHeight()/p.canvas.height;
+
+      p.texts.forEach(b=>{
+        const text=b.innerText
+          .replace(/\r/g,"")
+          .trim();
+
+        if(!text)return;
+
+        const x=
+          parseFloat(b.style.left)*scaleX;
+
+        const top=
+          parseFloat(b.style.top)*scaleY;
+
+        const fontSize=
+          parseFloat(b.style.fontSize)*scaleY;
+
+        const lines=text.split("\n");
+
+        lines.forEach((line,i)=>{
+          if(!line.trim())return;
+
+          page.drawText(line,{
+            x:x,
+            y:
+              page.getHeight()
+              -top
+              -fontSize
+              -i*fontSize*1.2,
+            size:fontSize,
+            font:font,
+            color:PDFLib.rgb(0,0,0)
+          });
+        });
+      });
+    });
+
+    const bytes=await doc.save();
+
+    const blob=new Blob(
+      [bytes],
+      {type:"application/pdf"}
+    );
+
+    const url=URL.createObjectURL(blob);
+
+    const a=document.createElement("a");
+    a.href=url;
+    a.download="edited-document.pdf";
+
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+
+    setTimeout(()=>{
+      URL.revokeObjectURL(url);
+    },1000);
+
+    showMessage("PDF downloaded successfully.");
+  }
+  catch(err){
+    console.error("PDF export error:",err);
+
+    showMessage(
+      "Download failed: "+err.message,
+      true
+    );
+  }
+};
+</script>
+
+</body>
+</html>
